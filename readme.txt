@@ -4,7 +4,7 @@ Tags: csv, import, export, custom post types, custom fields
 Requires at least: 6.6
 Tested up to: 7.0
 Requires PHP: 8.1
-Stable tag: 0.9.9.3
+Stable tag: 0.9.9.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -134,6 +134,11 @@ No. The free version works on its own. A Pro version is available separately for
 4. License management and Pro version features
 
 == Changelog ==
+
+= 0.9.9.4 =
+
+* Bundled JavaScript files to reduce HTTP requests and improve page load performance.
+* Updated export batch planner to use memory_limit for dynamic batch size calculation.
 
 = 0.9.9.3 =
 
