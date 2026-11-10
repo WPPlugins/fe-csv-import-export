@@ -753,7 +753,8 @@ class FE_CSV_Import_Export_Import_Meta_Tax {
 		array $context,
 		array &$dry_run_log
 	): void {
-		$dry_run = $context['dry_run'];
+		$dry_run     = $context['dry_run'];
+		$meta_fields = $this->filter_meta_fields_for_current_user( $meta_fields );
 
 		foreach ( $meta_fields as $key => $value ) {
 			// Skip empty values.
@@ -813,6 +814,10 @@ class FE_CSV_Import_Export_Import_Meta_Tax {
 			if ( count( $values ) > 1 ) {
 				foreach ( array_map( 'trim', $values ) as $single_value ) {
 					if ( '' !== $single_value ) {
+						$single_value = $this->sanitize_meta_value_for_storage( $single_value );
+						if ( null === $single_value ) {
+							continue;
+						}
 						// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,
 						// WordPress.DB.DirectDatabaseQuery.NoCaching,
 						// WordPress.DB.SlowDBQuery.slow_db_query_meta_key,
@@ -832,7 +837,10 @@ class FE_CSV_Import_Export_Import_Meta_Tax {
 				continue;
 			}
 
-			$value = trim( (string) ( $values[0] ?? '' ) );
+			$value = $this->sanitize_meta_value_for_storage( trim( (string) ( $values[0] ?? '' ) ) );
+			if ( null === $value ) {
+				continue;
+			}
 
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,
 			// WordPress.DB.DirectDatabaseQuery.NoCaching,
@@ -844,11 +852,47 @@ class FE_CSV_Import_Export_Import_Meta_Tax {
 				[
 					'post_id'    => $post_id,
 					'meta_key'   => $key, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-					'meta_value' => is_string( $value ) ? $value : maybe_serialize( $value ), // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+					'meta_value' => $value, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
 				],
 				[ '%d', '%s', '%s' ]
 			);
 		}
+	}
+
+	/**
+	 * Restrict meta fields for users without the unfiltered_html capability.
+	 *
+	 * Meta is written with direct DB queries, so protected meta keys are skipped
+	 * and string values containing HTML are passed through kses for such users.
+	 *
+	 * @since 1.0.3
+	 * @param array $meta_fields Meta fields keyed by meta key.
+	 * @return array Filtered meta fields.
+	 */
+	private function filter_meta_fields_for_current_user( array $meta_fields ): array {
+		if ( current_user_can( 'unfiltered_html' ) ) {
+			return $meta_fields;
+		}
+
+		/**
+		 * Filters whether protected meta keys may be imported by users without unfiltered_html.
+		 *
+		 * @since 1.0.3
+		 * @param bool $allow_protected_meta Whether to allow protected meta keys. Default false.
+		 */
+		$allow_protected_meta = (bool) apply_filters( 'fe_csv_import_export_allow_protected_meta_import', false );
+
+		$filtered = [];
+		foreach ( $meta_fields as $key => $value ) {
+			$key = (string) $key;
+			if ( ! $allow_protected_meta && is_protected_meta( $key, 'post' ) ) {
+				continue;
+			}
+
+			$filtered[ $key ] = ( is_string( $value ) && false !== strpos( $value, '<' ) ) ? wp_kses_post( $value ) : $value;
+		}
+
+		return $filtered;
 	}
 
 	/**
@@ -878,6 +922,7 @@ class FE_CSV_Import_Export_Import_Meta_Tax {
 
 			$post_id     = (int) ( $item['post_id'] ?? 0 );
 			$meta_fields = isset( $item['meta_fields'] ) && is_array( $item['meta_fields'] ) ? $item['meta_fields'] : [];
+			$meta_fields = $this->filter_meta_fields_for_current_user( $meta_fields );
 			if ( empty( $meta_fields ) || ( $post_id <= 0 && ! $dry_run ) ) {
 				continue;
 			}
@@ -904,6 +949,10 @@ class FE_CSV_Import_Export_Import_Meta_Tax {
 				$values = $this->get_csv_util()->split_pipe_separated_values( $value );
 				foreach ( array_map( 'trim', $values ) as $single_value ) {
 					if ( '' === $single_value ) {
+						continue;
+					}
+					$single_value = $this->sanitize_meta_value_for_storage( $single_value );
+					if ( null === $single_value ) {
 						continue;
 					}
 					$insert_rows[] = [
@@ -993,6 +1042,65 @@ class FE_CSV_Import_Export_Import_Meta_Tax {
 		if ( count( $dry_run_log ) > $dry_run_log_limit ) {
 			$dry_run_log = array_slice( $dry_run_log, -1 * $dry_run_log_limit );
 		}
+	}
+
+	/**
+	 * Sanitize a meta value before it is written to postmeta.
+	 *
+	 * Meta values are inserted into postmeta directly via $wpdb, bypassing the
+	 * double-serialization that add_post_meta() applies to serialized-looking
+	 * strings. A crafted serialized string stored raw would be turned into an
+	 * object by maybe_unserialize() on the next get_post_meta() call (PHP object
+	 * injection). Serialized input is only kept when it can be restored without
+	 * instantiating any class; anything else is rejected.
+	 *
+	 * @since 1.0.3
+	 * @param string $value Meta value candidate.
+	 * @return string|null Safe value to store, or null when the value must be skipped.
+	 */
+	private function sanitize_meta_value_for_storage( string $value ): ?string {
+		if ( ! is_serialized( $value ) ) {
+			return $value;
+		}
+
+		// phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.serialize_unserialize,WordPress.PHP.NoSilencedErrors.Discouraged -- Object creation is disabled to detect and reject PHP object injection payloads; malformed input may emit a warning.
+		$unserialized = @unserialize( $value, [ 'allowed_classes' => false ] );
+		if ( false === $unserialized && 'b:0;' !== $value ) {
+			return null;
+		}
+
+		if ( $this->meta_value_contains_incomplete_class( $unserialized ) ) {
+			return null;
+		}
+
+		return $value;
+	}
+
+	/**
+	 * Check whether a value contains __PHP_Incomplete_Class instances.
+	 *
+	 * With allowed_classes disabled, unserialize() replaces every object with
+	 * __PHP_Incomplete_Class, so their presence means the payload contained
+	 * object data that must not be stored raw.
+	 *
+	 * @since 1.0.3
+	 * @param mixed $value Value to inspect.
+	 * @return bool True when the value contains an incomplete class instance.
+	 */
+	private function meta_value_contains_incomplete_class( $value ): bool {
+		if ( $value instanceof \__PHP_Incomplete_Class ) {
+			return true;
+		}
+
+		if ( is_array( $value ) ) {
+			foreach ( $value as $item ) {
+				if ( $this->meta_value_contains_incomplete_class( $item ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 
 	/**
